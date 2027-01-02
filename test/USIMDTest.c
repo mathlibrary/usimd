@@ -191,6 +191,96 @@ void TestVmatrixmul(CuTest *tc)
 	}
 }
 
+void TestVmatrixmulBlocked(CuTest *tc)
+{
+	/* Exercise multiple J-panels (N > 32), 4x2 micro-tiles, odd row/col tails,
+	 * unrollx4 + vstep + scalar K tails (K = 19, 37, 60), non-zero initial C,
+	 * zero-dimension guards, and chunked_mm_simd / usimd_matrixmul_t_mp_simd. */
+	const int dims[4][3] = {
+		{13, 11, 19},
+		{37, 35, 60},
+		{9, 33, 37},
+		{8, 35, 45},
+	};
+	for (int d = 0; d < 4; d++)
+	{
+		int M = dims[d][0];
+		int N = dims[d][1];
+		int K = dims[d][2];
+		FLOAT_T **a = get2Darr(M, K);
+		FLOAT_T **b = get2Darr(N, K);
+		FLOAT_T **c_simd = get2Darr(M, N);
+		FLOAT_T **c_ref = get2Darr(M, N);
+		for (int i = 0; i < M; i++)
+		{
+			for (int k = 0; k < K; k++)
+			{
+				a[i][k] = (FLOAT_T)(((i * 7 + k * 3) % 19) - 9) * (FLOAT_T)0.25;
+			}
+		}
+		for (int j = 0; j < N; j++)
+		{
+			for (int k = 0; k < K; k++)
+			{
+				b[j][k] = (FLOAT_T)(((j * 5 + k * 11) % 17) - 8) * (FLOAT_T)0.25;
+			}
+		}
+		for (int i = 0; i < M; i++)
+		{
+			for (int j = 0; j < N; j++)
+			{
+				FLOAT_T init = (FLOAT_T)((i * 3 - j * 2) % 11) * (FLOAT_T)0.5;
+				c_simd[i][j] = init;
+				c_ref[i][j] = init;
+			}
+		}
+
+		if (d == 3)
+		{
+			usimd_matrixmul_t_mp_simd(a, b, c_simd, M, N, K);
+		}
+		else
+		{
+			usimd_matrixmul_t_simd(a, b, c_simd, M, N, K);
+		}
+		usimd_matrixmul_t(a, b, c_ref, M, N, K);
+
+		for (int i = 0; i < M; i++)
+		{
+			for (int j = 0; j < N; j++)
+			{
+				CuAssertDblEquals(tc, c_ref[i][j], c_simd[i][j], 1e-4);
+			}
+		}
+
+		for (int i = 0; i < M; i++)
+		{
+			free(a[i]);
+			free(c_simd[i]);
+			free(c_ref[i]);
+		}
+		for (int j = 0; j < N; j++)
+		{
+			free(b[j]);
+		}
+		free(a);
+		free(b);
+		free(c_simd);
+		free(c_ref);
+	}
+
+	/* Zero-dimension guards must return early without touching pointers. */
+	FLOAT_T sentinel_row[1] = {42.0};
+	FLOAT_T *sentinel[1] = {sentinel_row};
+	usimd_matrixmul_t_simd(sentinel, sentinel, sentinel, 0, 1, 1);
+	usimd_matrixmul_t_simd(sentinel, sentinel, sentinel, 1, 0, 1);
+	usimd_matrixmul_t_simd(sentinel, sentinel, sentinel, 1, 1, 0);
+	usimd_matrixmul_t_simd(NULL, NULL, NULL, 0, 1, 1);
+	usimd_matrixmul_t_simd(NULL, NULL, NULL, 1, 0, 1);
+	usimd_matrixmul_t_simd(NULL, NULL, NULL, 1, 1, 0);
+	CuAssertDblEquals(tc, 42.0, sentinel_row[0], 1e-6);
+}
+
 void TestVpopcnt(CuTest *tc)
 {
 	uint64_t data[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -260,6 +350,7 @@ CuSuite *USIMDGetSuite()
 	SUITE_ADD_TEST(suite, TestVfcond);
 	SUITE_ADD_TEST(suite, TestVarrmax);
 	SUITE_ADD_TEST(suite, TestVmatrixmul);
+	SUITE_ADD_TEST(suite, TestVmatrixmulBlocked);
 	SUITE_ADD_TEST(suite, TestVpopcnt);
 	SUITE_ADD_TEST(suite, TestVcountnonzero);
 	SUITE_ADD_TEST(suite, TestVsort);

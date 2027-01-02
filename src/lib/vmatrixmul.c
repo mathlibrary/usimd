@@ -1,87 +1,189 @@
 #include "common.h"
 #include "../simd/simd.h"
 
-void chunked_mm_simd(FLOAT_T **matrix_a, FLOAT_T **matrix_b, FLOAT_T **result_matrix,
-                     int M, int N, int K, int chunk, int n_chunks)
+#if V_SIMD && (!defined(DOUBLE_T) || V_SIMD_F64)
+#define USIMD_MM_HAS_SIMD 1
+#ifdef DOUBLE_T
+#define USIMD_MM_VEC v_f64
+#define USIMD_MM_STEP v_nlanes_f64
+#define USIMD_MM_ZERO v_zero_f64
+#define USIMD_MM_LOAD v_load_f64
+#define USIMD_MM_MULADD v_muladd_f64
+#define USIMD_MM_ADD v_add_f64
+#define USIMD_MM_SUM v_sum_f64
+#else
+#define USIMD_MM_VEC v_f32
+#define USIMD_MM_STEP v_nlanes_f32
+#define USIMD_MM_ZERO v_zero_f32
+#define USIMD_MM_LOAD v_load_f32
+#define USIMD_MM_MULADD v_muladd_f32
+#define USIMD_MM_ADD v_add_f32
+#define USIMD_MM_SUM v_sum_f32
+#endif
+#else
+#define USIMD_MM_HAS_SIMD 0
+#endif
+
+static inline void usimd_mm_dot1x1(const FLOAT_T *a, const FLOAT_T *b, FLOAT_T *c, int K)
 {
-#if V_SIMD
-#ifdef DOUBLE_T
-    v_f64 va0, va1, va2, va3;
-    v_f64 vb0, vb1, vb2, vb3;
-    v_f64 vresult;
-    const int vstep = v_nlanes_f64;
-#else
-    v_f32 va0, va1, va2, va3;
-    v_f32 vb0, vb1, vb2, vb3;
-    v_f32 vresult;
-    const int vstep = v_nlanes_f32;
-#endif
-    const int unrollx4 = K & -vstep * 4;
-#endif
-    for (int i = chunk * (M / n_chunks); i < (chunk + 1) * (M / n_chunks); i++)
+    int k = 0;
+    FLOAT_T sum = 0.0;
+#if USIMD_MM_HAS_SIMD
+    const int vstep = USIMD_MM_STEP;
+    const int unrollx4 = K & (-vstep * 4);
+    const int unrollx = K & -vstep;
+    USIMD_MM_VEC vresult0 = USIMD_MM_ZERO();
+    USIMD_MM_VEC vresult1 = USIMD_MM_ZERO();
+    USIMD_MM_VEC vresult2 = USIMD_MM_ZERO();
+    USIMD_MM_VEC vresult3 = USIMD_MM_ZERO();
+    for (; k < unrollx4; k += vstep * 4)
     {
-        for (int j = 0; j < N; j++)
+        USIMD_MM_VEC va0 = USIMD_MM_LOAD(a + k);
+        USIMD_MM_VEC vb0 = USIMD_MM_LOAD(b + k);
+        USIMD_MM_VEC va1 = USIMD_MM_LOAD(a + k + vstep);
+        USIMD_MM_VEC vb1 = USIMD_MM_LOAD(b + k + vstep);
+        USIMD_MM_VEC va2 = USIMD_MM_LOAD(a + k + vstep * 2);
+        USIMD_MM_VEC vb2 = USIMD_MM_LOAD(b + k + vstep * 2);
+        USIMD_MM_VEC va3 = USIMD_MM_LOAD(a + k + vstep * 3);
+        USIMD_MM_VEC vb3 = USIMD_MM_LOAD(b + k + vstep * 3);
+        vresult0 = USIMD_MM_MULADD(va0, vb0, vresult0);
+        vresult1 = USIMD_MM_MULADD(va1, vb1, vresult1);
+        vresult2 = USIMD_MM_MULADD(va2, vb2, vresult2);
+        vresult3 = USIMD_MM_MULADD(va3, vb3, vresult3);
+    }
+    vresult0 = USIMD_MM_ADD(USIMD_MM_ADD(vresult0, vresult1), USIMD_MM_ADD(vresult2, vresult3));
+    for (; k < unrollx; k += vstep)
+    {
+        vresult0 = USIMD_MM_MULADD(USIMD_MM_LOAD(a + k), USIMD_MM_LOAD(b + k), vresult0);
+    }
+    sum = USIMD_MM_SUM(vresult0);
+#endif
+    for (; k < K; k++)
+    {
+        sum += a[k] * b[k];
+    }
+    *c += sum;
+}
+
+static inline void usimd_mm_tile4x2(FLOAT_T **matrix_a, FLOAT_T **matrix_b,
+                                    FLOAT_T **result_matrix, int i, int j, int K)
+{
+    const FLOAT_T *a0 = matrix_a[i];
+    const FLOAT_T *a1 = matrix_a[i + 1];
+    const FLOAT_T *a2 = matrix_a[i + 2];
+    const FLOAT_T *a3 = matrix_a[i + 3];
+    const FLOAT_T *b0 = matrix_b[j];
+    const FLOAT_T *b1 = matrix_b[j + 1];
+    int k = 0;
+    FLOAT_T s00 = 0.0, s01 = 0.0;
+    FLOAT_T s10 = 0.0, s11 = 0.0;
+    FLOAT_T s20 = 0.0, s21 = 0.0;
+    FLOAT_T s30 = 0.0, s31 = 0.0;
+#if USIMD_MM_HAS_SIMD
+    const int vstep = USIMD_MM_STEP;
+    const int unrollx = K & -vstep;
+    USIMD_MM_VEC c00 = USIMD_MM_ZERO(), c01 = USIMD_MM_ZERO();
+    USIMD_MM_VEC c10 = USIMD_MM_ZERO(), c11 = USIMD_MM_ZERO();
+    USIMD_MM_VEC c20 = USIMD_MM_ZERO(), c21 = USIMD_MM_ZERO();
+    USIMD_MM_VEC c30 = USIMD_MM_ZERO(), c31 = USIMD_MM_ZERO();
+    for (; k < unrollx; k += vstep)
+    {
+        USIMD_MM_VEC vb0 = USIMD_MM_LOAD(b0 + k);
+        USIMD_MM_VEC vb1 = USIMD_MM_LOAD(b1 + k);
+        USIMD_MM_VEC va = USIMD_MM_LOAD(a0 + k);
+        c00 = USIMD_MM_MULADD(va, vb0, c00);
+        c01 = USIMD_MM_MULADD(va, vb1, c01);
+        va = USIMD_MM_LOAD(a1 + k);
+        c10 = USIMD_MM_MULADD(va, vb0, c10);
+        c11 = USIMD_MM_MULADD(va, vb1, c11);
+        va = USIMD_MM_LOAD(a2 + k);
+        c20 = USIMD_MM_MULADD(va, vb0, c20);
+        c21 = USIMD_MM_MULADD(va, vb1, c21);
+        va = USIMD_MM_LOAD(a3 + k);
+        c30 = USIMD_MM_MULADD(va, vb0, c30);
+        c31 = USIMD_MM_MULADD(va, vb1, c31);
+    }
+    s00 = USIMD_MM_SUM(c00);
+    s01 = USIMD_MM_SUM(c01);
+    s10 = USIMD_MM_SUM(c10);
+    s11 = USIMD_MM_SUM(c11);
+    s20 = USIMD_MM_SUM(c20);
+    s21 = USIMD_MM_SUM(c21);
+    s30 = USIMD_MM_SUM(c30);
+    s31 = USIMD_MM_SUM(c31);
+#endif
+    for (; k < K; k++)
+    {
+        FLOAT_T fb0 = b0[k];
+        FLOAT_T fb1 = b1[k];
+        FLOAT_T fa0 = a0[k];
+        FLOAT_T fa1 = a1[k];
+        FLOAT_T fa2 = a2[k];
+        FLOAT_T fa3 = a3[k];
+        s00 += fa0 * fb0;
+        s01 += fa0 * fb1;
+        s10 += fa1 * fb0;
+        s11 += fa1 * fb1;
+        s20 += fa2 * fb0;
+        s21 += fa2 * fb1;
+        s30 += fa3 * fb0;
+        s31 += fa3 * fb1;
+    }
+    result_matrix[i][j] += s00;
+    result_matrix[i][j + 1] += s01;
+    result_matrix[i + 1][j] += s10;
+    result_matrix[i + 1][j + 1] += s11;
+    result_matrix[i + 2][j] += s20;
+    result_matrix[i + 2][j + 1] += s21;
+    result_matrix[i + 3][j] += s30;
+    result_matrix[i + 3][j + 1] += s31;
+}
+
+static void usimd_mm_t_simd_range(FLOAT_T **matrix_a, FLOAT_T **matrix_b,
+                                  FLOAT_T **result_matrix, int i_start, int i_end,
+                                  int N, int K)
+{
+    if (i_start >= i_end || N <= 0 || K <= 0)
+    {
+        return;
+    }
+    /* Tile columns of B^T into cache-resident panels of 32 rows. */
+    const int jb_step = 32;
+    for (int jb = 0; jb < N; jb += jb_step)
+    {
+        int j_end = jb + jb_step < N ? jb + jb_step : N;
+        int i = i_start;
+        for (; i + 4 <= i_end; i += 4)
         {
-            int k = 0;
-#if V_SIMD
-#ifdef DOUBLE_T
-            v_f64 vresult0 = v_zero_f64();
-            v_f64 vresult1 = v_zero_f64();
-            v_f64 vresult2 = v_zero_f64();
-            v_f64 vresult3 = v_zero_f64();
-            for (; k < unrollx4; k += vstep * 4)
+            int j = jb;
+            for (; j + 2 <= j_end; j += 2)
             {
-                // load
-                va0 = v_load_f64(matrix_a[i] + k);
-                vb0 = v_load_f64(matrix_b[j] + k);
-                va1 = v_load_f64(matrix_a[i] + k + vstep);
-                vb1 = v_load_f64(matrix_b[j] + k + vstep);
-                va2 = v_load_f64(matrix_a[i] + k + vstep * 2);
-                vb2 = v_load_f64(matrix_b[j] + k + vstep * 2);
-                va3 = v_load_f64(matrix_a[i] + k + vstep * 3);
-                vb3 = v_load_f64(matrix_b[j] + k + vstep * 3);
-                // multiply
-                vresult0 = v_muladd_f64(va0, vb0, vresult0);
-                vresult1 = v_muladd_f64(va1, vb1, vresult1);
-                vresult2 = v_muladd_f64(va2, vb2, vresult2);
-                vresult3 = v_muladd_f64(va3, vb3, vresult3);
+                usimd_mm_tile4x2(matrix_a, matrix_b, result_matrix, i, j, K);
             }
-            vresult0 = v_add_f64(v_add_f64(vresult0, vresult1), v_add_f64(vresult2, vresult3));
-            // store
-            result_matrix[i][j] += v_sum_f64(vresult0);
-#else
-            v_f32 vresult0 = v_zero_f32();
-            v_f32 vresult1 = v_zero_f32();
-            v_f32 vresult2 = v_zero_f32();
-            v_f32 vresult3 = v_zero_f32();
-            for (; k < unrollx4; k += vstep * 4)
+            for (; j < j_end; j++)
             {
-                // load
-                va0 = v_load_f32(matrix_a[i] + k);
-                vb0 = v_load_f32(matrix_b[j] + k);
-                va1 = v_load_f32(matrix_a[i] + k + vstep);
-                vb1 = v_load_f32(matrix_b[j] + k + vstep);
-                va2 = v_load_f32(matrix_a[i] + k + vstep * 2);
-                vb2 = v_load_f32(matrix_b[j] + k + vstep * 2);
-                va3 = v_load_f32(matrix_a[i] + k + vstep * 3);
-                vb3 = v_load_f32(matrix_b[j] + k + vstep * 3);
-                // multiply
-                vresult0 = v_muladd_f32(va0, vb0, vresult0);
-                vresult1 = v_muladd_f32(va1, vb1, vresult1);
-                vresult2 = v_muladd_f32(va2, vb2, vresult2);
-                vresult3 = v_muladd_f32(va3, vb3, vresult3);
+                usimd_mm_dot1x1(matrix_a[i], matrix_b[j], &result_matrix[i][j], K);
+                usimd_mm_dot1x1(matrix_a[i + 1], matrix_b[j], &result_matrix[i + 1][j], K);
+                usimd_mm_dot1x1(matrix_a[i + 2], matrix_b[j], &result_matrix[i + 2][j], K);
+                usimd_mm_dot1x1(matrix_a[i + 3], matrix_b[j], &result_matrix[i + 3][j], K);
             }
-            vresult0 = v_add_f32(v_add_f32(vresult0, vresult1), v_add_f32(vresult2, vresult3));
-            // store
-            result_matrix[i][j] += v_sum_f32(vresult0);
-#endif
-#endif
-            for (; k < K; k++)
+        }
+        for (; i < i_end; i++)
+        {
+            for (int j = jb; j < j_end; j++)
             {
-                result_matrix[i][j] += matrix_a[i][k] * matrix_b[j][k];
+                usimd_mm_dot1x1(matrix_a[i], matrix_b[j], &result_matrix[i][j], K);
             }
         }
     }
+}
+
+void chunked_mm_simd(FLOAT_T **matrix_a, FLOAT_T **matrix_b, FLOAT_T **result_matrix,
+                     int M, int N, int K, int chunk, int n_chunks)
+{
+    int i_start = chunk * (M / n_chunks);
+    int i_end = (chunk + 1) * (M / n_chunks);
+    usimd_mm_t_simd_range(matrix_a, matrix_b, result_matrix, i_start, i_end, N, K);
 }
 
 /* matrix_b is transposed, accelerate through manully SIMD optimzation and multiple thread openmp
@@ -133,85 +235,19 @@ void usimd_matrixmul_t_mp_simd(FLOAT_T **matrix_a, FLOAT_T **matrix_b, FLOAT_T *
 void usimd_matrixmul_t_simd(FLOAT_T **matrix_a, FLOAT_T **matrix_b, FLOAT_T **result_matrix,
                             int M, int N, int K)
 {
-#if V_SIMD
-#ifdef DOUBLE_T
-    v_f64 va0, va1, va2, va3;
-    v_f64 vb0, vb1, vb2, vb3;
-    v_f64 vresult;
-    const int vstep = v_nlanes_f64;
-#else
-    v_f32 va0, va1, va2, va3;
-    v_f32 vb0, vb1, vb2, vb3;
-    v_f32 vresult;
-    const int vstep = v_nlanes_f32;
-#endif
-    const int unrollx4 = K & -vstep * 4;
-#endif
-    for (int i = 0; i < M; i++)
-    {
-        for (int j = 0; j < N; j++)
-        {
-            int k = 0;
-#if V_SIMD
-#ifdef DOUBLE_T
-            v_f64 vresult0 = v_zero_f64();
-            v_f64 vresult1 = v_zero_f64();
-            v_f64 vresult2 = v_zero_f64();
-            v_f64 vresult3 = v_zero_f64();
-            for (; k < unrollx4; k += vstep * 4)
-            {
-                // load
-                va0 = v_load_f64(matrix_a[i] + k);
-                vb0 = v_load_f64(matrix_b[j] + k);
-                va1 = v_load_f64(matrix_a[i] + k + vstep);
-                vb1 = v_load_f64(matrix_b[j] + k + vstep);
-                va2 = v_load_f64(matrix_a[i] + k + vstep * 2);
-                vb2 = v_load_f64(matrix_b[j] + k + vstep * 2);
-                va3 = v_load_f64(matrix_a[i] + k + vstep * 3);
-                vb3 = v_load_f64(matrix_b[j] + k + vstep * 3);
-                // multiply
-                vresult0 = v_muladd_f64(va0, vb0, vresult0);
-                vresult1 = v_muladd_f64(va1, vb1, vresult1);
-                vresult2 = v_muladd_f64(va2, vb2, vresult2);
-                vresult3 = v_muladd_f64(va3, vb3, vresult3);
-            }
-            vresult0 = v_add_f64(v_add_f64(vresult0, vresult1), v_add_f64(vresult2, vresult3));
-            // store
-            result_matrix[i][j] += v_sum_f64(vresult0);
-#else
-            v_f32 vresult0 = v_zero_f32();
-            v_f32 vresult1 = v_zero_f32();
-            v_f32 vresult2 = v_zero_f32();
-            v_f32 vresult3 = v_zero_f32();
-            for (; k < unrollx4; k += vstep * 4)
-            {
-                // load
-                va0 = v_load_f32(matrix_a[i] + k);
-                vb0 = v_load_f32(matrix_b[j] + k);
-                va1 = v_load_f32(matrix_a[i] + k + vstep);
-                vb1 = v_load_f32(matrix_b[j] + k + vstep);
-                va2 = v_load_f32(matrix_a[i] + k + vstep * 2);
-                vb2 = v_load_f32(matrix_b[j] + k + vstep * 2);
-                va3 = v_load_f32(matrix_a[i] + k + vstep * 3);
-                vb3 = v_load_f32(matrix_b[j] + k + vstep * 3);
-                // multiply
-                vresult0 = v_muladd_f32(va0, vb0, vresult0);
-                vresult1 = v_muladd_f32(va1, vb1, vresult1);
-                vresult2 = v_muladd_f32(va2, vb2, vresult2);
-                vresult3 = v_muladd_f32(va3, vb3, vresult3);
-            }
-            vresult0 = v_add_f32(v_add_f32(vresult0, vresult1), v_add_f32(vresult2, vresult3));
-            // store
-            result_matrix[i][j] += v_sum_f32(vresult0);
-#endif
-#endif
-            for (; k < K; k++)
-            {
-                result_matrix[i][j] += matrix_a[i][k] * matrix_b[j][k];
-            }
-        }
-    }
+    usimd_mm_t_simd_range(matrix_a, matrix_b, result_matrix, 0, M, N, K);
 }
+
+#undef USIMD_MM_HAS_SIMD
+#ifdef USIMD_MM_VEC
+#undef USIMD_MM_VEC
+#undef USIMD_MM_STEP
+#undef USIMD_MM_ZERO
+#undef USIMD_MM_LOAD
+#undef USIMD_MM_MULADD
+#undef USIMD_MM_ADD
+#undef USIMD_MM_SUM
+#endif
 
 void chunked_mm(FLOAT_T **matrix_a, FLOAT_T **matrix_b, FLOAT_T **result_matrix,
                 int M, int N, int K, int chunk, int n_chunks)
